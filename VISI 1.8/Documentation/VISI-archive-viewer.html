@@ -1,0 +1,339 @@
+<!DOCTYPE html>
+<html lang="nl">
+<head>
+<meta charset="utf-8">
+<title>VISI export viewer</title>
+<style>
+body { font-family: Arial, Helvetica, sans-serif; margin: 16px; color: #222; }
+h1 { font-size: 18px; margin: 0 0 12px; }
+#drop { border: 2px dashed #bbb; border-radius: 6px; padding: 18px; text-align: center; color: #555; margin-bottom: 12px; }
+#drop.over { border-color: #3b7ddd; background: #eef5ff; }
+#drop label { color: #1a55c4; text-decoration: underline; cursor: pointer; }
+#status { font-size: 13px; color: #555; margin-bottom: 10px; min-height: 1em; }
+#status.err { color: #b00020; }
+table { width: 100%; border-collapse: collapse; }
+th, td { border: 1px solid #ccc; padding: 8px; text-align: left; }
+th { background-color: #f4f4f4; }
+a { color: blue; text-decoration: none; cursor: pointer; }
+a:hover { text-decoration: underline; }
+tr.xv-active td { background: #eef5ff; }
+
+#xv-overlay { position: fixed; inset: 0; background: rgba(0,0,0,.45); display: none; z-index: 1000; }
+#xv-panel { position: absolute; inset: 4% 5%; background: #fff; border-radius: 6px; display: flex; flex-direction: column; box-shadow: 0 8px 30px rgba(0,0,0,.3); }
+#xv-head { padding: 10px 14px; border-bottom: 1px solid #ddd; display: flex; gap: 8px; align-items: center; font-size: 14px; }
+#xv-title { flex: 1; font-weight: bold; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#xv-head button { font: 13px Arial, sans-serif; padding: 4px 10px; cursor: pointer; }
+#xv-body { flex: 1; overflow: auto; padding: 12px 16px; font: 13px/1.45 Consolas, Menlo, monospace; white-space: pre-wrap; word-break: break-word; }
+#xv-body details > :not(summary) { margin-left: 1.6em; display: block; }
+#xv-body summary { cursor: pointer; list-style: none; }
+#xv-body summary::-webkit-details-marker { display: none; }
+#xv-body summary::before { content: "\25BE "; color: #888; }
+#xv-body details:not([open]) > summary::before { content: "\25B8 "; }
+#xv-body details:not([open]) > summary::after { content: " \2026"; color: #888; }
+.xv-line { display: block; margin-left: 1.15em; }
+.xv-tag { color: #881280; } .xv-an { color: #994500; } .xv-av { color: #1a1aa6; }
+.xv-txt { color: #000; } .xv-com { color: #236e25; font-style: italic; }
+.xv-err { color: #b00020; font-family: Arial, sans-serif; white-space: pre-wrap; }
+.xv-list { font-family: Arial, sans-serif; white-space: normal; }
+.xv-list li { margin: 4px 0; }
+</style>
+</head>
+<body>
+<h1>VISI export viewer</h1>
+<div id="drop">
+  Drop the export <b>.zip</b> here, or <label for="zipfile">choose the zip file</label>.
+  <input type="file" id="zipfile" accept=".zip,application/zip" hidden>
+  <div style="font-size:12px;margin-top:6px">The zip is read in your browser only. Nothing is extracted, uploaded or changed.</div>
+</div>
+<div id="status"></div>
+<div id="content"></div>
+
+<div id="xv-overlay">
+  <div id="xv-panel">
+    <div id="xv-head">
+      <span id="xv-title"></span>
+      <button id="xv-expand">Expand all</button>
+      <button id="xv-collapse">Collapse all</button>
+      <button id="xv-copy">Copy XML</button>
+      <button id="xv-raw">Open in new tab</button>
+      <button id="xv-close">Close</button>
+    </div>
+    <div id="xv-body"></div>
+  </div>
+</div>
+
+<script>
+(function () {
+  'use strict';
+  var ROOT_TAG = 'root';
+
+  var zip = null;          // { buf, dv, entries: Map(path -> entry) }
+  var htmlDir = '';        // folder of Export.html inside the zip
+  var currentXml = '';
+
+  var $ = function (id) { return document.getElementById(id); };
+  var statusEl = $('status'), content = $('content'), overlay = $('xv-overlay'), body = $('xv-body'), title = $('xv-title');
+
+  function status(msg, isErr) { statusEl.textContent = msg; statusEl.className = isErr ? 'err' : ''; }
+
+  // ===================== ZIP reading (read-only) =====================
+  function readZip(buf) {
+    var dv = new DataView(buf), u8 = new Uint8Array(buf), n = buf.byteLength;
+    var eocd = -1;
+    for (var i = n - 22; i >= Math.max(0, n - 22 - 65535); i--) {
+      if (dv.getUint32(i, true) === 0x06054b50) { eocd = i; break; }
+    }
+    if (eocd < 0) throw new Error('This is not a zip file (or it is damaged).');
+    var count = dv.getUint16(eocd + 10, true);
+    var cdOff = dv.getUint32(eocd + 16, true);
+    if ((cdOff === 0xFFFFFFFF || count === 0xFFFF) && eocd >= 20 && dv.getUint32(eocd - 20, true) === 0x07064b50) {
+      var z64 = Number(dv.getBigUint64(eocd - 12, true));          // ZIP64 end of central directory
+      count = Number(dv.getBigUint64(z64 + 32, true));
+      cdOff = Number(dv.getBigUint64(z64 + 48, true));
+    }
+    var entries = new Map(), p = cdOff;
+    for (var k = 0; k < count; k++) {
+      if (dv.getUint32(p, true) !== 0x02014b50) throw new Error('Zip directory is damaged.');
+      var flags = dv.getUint16(p + 8, true), method = dv.getUint16(p + 10, true);
+      var csize = dv.getUint32(p + 20, true), usize = dv.getUint32(p + 24, true);
+      var nl = dv.getUint16(p + 28, true), el = dv.getUint16(p + 30, true), cl = dv.getUint16(p + 32, true);
+      var off = dv.getUint32(p + 42, true);
+      var name = new TextDecoder((flags & 0x800) ? 'utf-8' : 'windows-1252').decode(u8.subarray(p + 46, p + 46 + nl));
+      if (usize === 0xFFFFFFFF || csize === 0xFFFFFFFF || off === 0xFFFFFFFF) {   // ZIP64 extra field
+        var e = p + 46 + nl, end = e + el;
+        while (e + 4 <= end) {
+          var id = dv.getUint16(e, true), sz = dv.getUint16(e + 2, true), q = e + 4;
+          if (id === 1) {
+            if (usize === 0xFFFFFFFF) { usize = Number(dv.getBigUint64(q, true)); q += 8; }
+            if (csize === 0xFFFFFFFF) { csize = Number(dv.getBigUint64(q, true)); q += 8; }
+            if (off === 0xFFFFFFFF) { off = Number(dv.getBigUint64(q, true)); }
+          }
+          e += 4 + sz;
+        }
+      }
+      name = name.replace(/\\/g, '/');
+      entries.set(name, { name: name, flags: flags, method: method, csize: csize, off: off });
+      p += 46 + nl + el + cl;
+    }
+    return { buf: buf, dv: dv, entries: entries };
+  }
+
+  function readEntry(entry) {
+    var dv = zip.dv, lo = entry.off;
+    if (dv.getUint32(lo, true) !== 0x04034b50) return Promise.reject(new Error('Zip entry is damaged: ' + entry.name));
+    if (entry.flags & 1) return Promise.reject(new Error('This file is encrypted in the zip: ' + entry.name));
+    var start = lo + 30 + dv.getUint16(lo + 26, true) + dv.getUint16(lo + 28, true);
+    var data = new Uint8Array(zip.buf, start, entry.csize);
+    if (entry.method === 0) return Promise.resolve(data.slice());
+    if (entry.method === 8) {
+      if (typeof DecompressionStream === 'undefined')
+        return Promise.reject(new Error('This browser cannot unpack zip files. Use a current Chrome, Edge or Firefox.'));
+      var stream = new Blob([data]).stream().pipeThrough(new DecompressionStream('deflate-raw'));
+      return new Response(stream).arrayBuffer().then(function (b) { return new Uint8Array(b); });
+    }
+    return Promise.reject(new Error('Unsupported compression (method ' + entry.method + ') for ' + entry.name));
+  }
+
+  function findEntry(path) {
+    if (zip.entries.has(path)) return zip.entries.get(path);
+    var lower = path.toLowerCase();
+    for (var e of zip.entries.values()) if (e.name.toLowerCase() === lower) return e;
+    return null;
+  }
+
+  // Resolve a link from Export.html to a path inside the zip
+  function resolve(href) {
+    var u = new URL(href, 'http://zip.invalid/' + htmlDir);
+    return decodeURIComponent(u.pathname).replace(/^\//, '');
+  }
+
+  // ===================== text / XML =====================
+  function decode(bytes) {
+    if (bytes[0] === 0xEF && bytes[1] === 0xBB && bytes[2] === 0xBF) return new TextDecoder('utf-8').decode(bytes.subarray(3));
+    if ((bytes[0] === 0xFF && bytes[1] === 0xFE) || (bytes[0] === 0xFE && bytes[1] === 0xFF))
+      return new TextDecoder(bytes[0] === 0xFF ? 'utf-16le' : 'utf-16be').decode(bytes.subarray(2));
+    var head = new TextDecoder('windows-1252').decode(bytes.subarray(0, 300));
+    var m = head.match(/<\?xml[^>]*encoding\s*=\s*["']([\w.:-]+)["']/i) || head.match(/<meta[^>]*charset\s*=\s*["']?([\w.:-]+)/i);
+    try { return new TextDecoder(m ? m[1] : 'utf-8').decode(bytes); }
+    catch (e) { return new TextDecoder('utf-8').decode(bytes); }
+  }
+
+  function wrap(text) {
+    var inner = text
+      .replace(/^﻿/, '')
+      .replace(/<\?xml[^?]*\?>/i, '')
+      .replace(/<!DOCTYPE[^>\[]*(\[[\s\S]*?\])?\s*>/gi, '');
+    return '<?xml version="1.0" encoding="UTF-8"?>\n<' + ROOT_TAG + '>\n' + inner.trim() + '\n</' + ROOT_TAG + '>';
+  }
+
+  function span(cls, txt) { var s = document.createElement('span'); s.className = cls; s.textContent = txt; return s; }
+  function line() { var s = document.createElement('span'); s.className = 'xv-line'; return s; }
+
+  function openTag(el, selfClose) {
+    var f = document.createDocumentFragment();
+    f.appendChild(span('xv-tag', '<' + el.nodeName));
+    for (var i = 0; i < el.attributes.length; i++) {
+      var a = el.attributes[i];
+      f.appendChild(document.createTextNode(' '));
+      f.appendChild(span('xv-an', a.name));
+      f.appendChild(document.createTextNode('='));
+      f.appendChild(span('xv-av', '"' + a.value + '"'));
+    }
+    f.appendChild(span('xv-tag', selfClose ? '/>' : '>'));
+    return f;
+  }
+
+  function render(node) {
+    if (node.nodeType === 3 || node.nodeType === 4) {
+      var t = node.nodeValue.trim();
+      if (!t) return null;
+      var l = line(); l.appendChild(span('xv-txt', node.nodeType === 4 ? '<![CDATA[' + t + ']]>' : t)); return l;
+    }
+    if (node.nodeType === 8) { var c = line(); c.appendChild(span('xv-com', '<!--' + node.nodeValue + '-->')); return c; }
+    if (node.nodeType !== 1) return null;
+
+    var kids = Array.prototype.filter.call(node.childNodes, function (n) {
+      return n.nodeType === 1 || n.nodeType === 8 || n.nodeType === 4 || (n.nodeType === 3 && n.nodeValue.trim());
+    });
+    var closeTag = span('xv-tag', '</' + node.nodeName + '>');
+    if (kids.length === 0) { var e = line(); e.appendChild(openTag(node, true)); return e; }
+    if (kids.length === 1 && kids[0].nodeType === 3) {
+      var s = line(); s.appendChild(openTag(node, false)); s.appendChild(span('xv-txt', kids[0].nodeValue.trim())); s.appendChild(closeTag); return s;
+    }
+    var d = document.createElement('details'); d.open = true;
+    var sum = document.createElement('summary'); sum.appendChild(openTag(node, false)); d.appendChild(sum);
+    kids.forEach(function (k) { var r = render(k); if (r) d.appendChild(r); });
+    var end = document.createElement('span'); end.style.marginLeft = '0'; end.style.paddingLeft = '0.85em'; end.appendChild(closeTag);
+    d.appendChild(end);
+    return d;
+  }
+
+  // ===================== viewer =====================
+  function openViewer(name) { title.textContent = name; body.textContent = ''; overlay.style.display = 'block'; body.scrollTop = 0; }
+  function closeViewer() { overlay.style.display = 'none'; }
+
+  function showXml(name, text) {
+    currentXml = wrap(text);
+    openViewer(name);
+    var doc = new DOMParser().parseFromString(currentXml, 'application/xml');
+    var err = doc.getElementsByTagName('parsererror')[0];
+    if (err) {
+      body.appendChild(span('xv-err', 'Could not parse the XML, even after adding <' + ROOT_TAG + '>:\n' + err.textContent + '\n\n'));
+      body.appendChild(document.createTextNode(currentXml));
+    } else {
+      body.appendChild(render(doc.documentElement));
+    }
+  }
+
+  function showError(name, msg) { currentXml = ''; openViewer(name); body.appendChild(span('xv-err', msg)); }
+
+  function download(entry) {
+    readEntry(entry).then(function (bytes) {
+      var a = document.createElement('a');
+      a.href = URL.createObjectURL(new Blob([bytes]));
+      a.download = entry.name.split('/').pop();
+      document.body.appendChild(a); a.click(); a.remove();
+    }).catch(function (e) { showError(entry.name, e.message); });
+  }
+
+  function openPath(path, label) {
+    var entry = findEntry(path);
+    if (entry && !/\/$/.test(entry.name)) {
+      if (/\.xml$/i.test(entry.name)) {
+        readEntry(entry).then(function (b) { showXml(label, decode(b)); })
+          .catch(function (e) { showError(label, e.message); });
+      } else {
+        download(entry);
+      }
+      return;
+    }
+    // A folder (transaction): list what is inside it
+    var prefix = path.replace(/\/?$/, '/'), lowerPrefix = prefix.toLowerCase();
+    var files = [];
+    zip.entries.forEach(function (e) {
+      if (e.name.toLowerCase().indexOf(lowerPrefix) === 0 && !/\/$/.test(e.name)) files.push(e);
+    });
+    if (!files.length) { showError(label, 'Not found in the zip:\n' + path); return; }
+    files.sort(function (a, b) { return a.name < b.name ? -1 : 1; });
+    currentXml = '';
+    openViewer(label);
+    var ul = document.createElement('ul'); ul.className = 'xv-list';
+    files.forEach(function (e) {
+      var li = document.createElement('li'), a = document.createElement('a');
+      a.textContent = e.name.slice(prefix.length);
+      a.onclick = function () { openPath(e.name, label + '  —  ' + a.textContent); };
+      li.appendChild(a); ul.appendChild(li);
+    });
+    body.appendChild(ul);
+  }
+
+  // ===================== loading the zip =====================
+  function loadZip(file) {
+    status('Reading ' + file.name + ' …');
+    content.textContent = '';
+    file.arrayBuffer().then(function (buf) {
+      zip = readZip(buf);
+      var htmls = Array.from(zip.entries.values()).filter(function (e) { return /\.html?$/i.test(e.name); });
+      if (!htmls.length) throw new Error('No Export.html found in ' + file.name + '.');
+      htmls.sort(function (a, b) {
+        var ea = /(^|\/)export\.html?$/i.test(a.name) ? 0 : 1, eb = /(^|\/)export\.html?$/i.test(b.name) ? 0 : 1;
+        return ea - eb || a.name.split('/').length - b.name.split('/').length;
+      });
+      var html = htmls[0];
+      htmlDir = html.name.indexOf('/') >= 0 ? html.name.slice(0, html.name.lastIndexOf('/') + 1) : '';
+      return readEntry(html).then(function (b) { return { name: html.name, text: decode(b) }; });
+    }).then(function (h) {
+      var doc = new DOMParser().parseFromString(h.text, 'text/html');
+      var tables = doc.querySelectorAll('table');
+      if (!tables.length) throw new Error(h.name + ' contains no table.');
+      tables.forEach(function (t) {
+        var node = document.importNode(t, true);
+        node.querySelectorAll('script').forEach(function (s) { s.remove(); });
+        content.appendChild(node);
+      });
+      wireLinks();
+      status(file.name + '  —  ' + h.name + '  (' + zip.entries.size + ' files in zip)');
+    }).catch(function (e) { status(e.message, true); });
+  }
+
+  function wireLinks() {
+    content.querySelectorAll('a[href]').forEach(function (a) {
+      var href = a.getAttribute('href');
+      if (/^[a-z]+:/i.test(href) || href.charAt(0) === '#') return;   // leave external links alone
+      var path = resolve(href);
+      a.removeAttribute('href');                                     // never navigate to the (unreachable) original
+      a.setAttribute('role', 'link'); a.tabIndex = 0;
+      a.title = path;
+      var go = function () {
+        content.querySelectorAll('tr.xv-active').forEach(function (r) { r.classList.remove('xv-active'); });
+        var row = a.closest('tr'); if (row) row.classList.add('xv-active');
+        var cells = row ? row.cells : [];
+        var label = (cells[1] && cells[1].textContent.trim() ? cells[1].textContent.trim() + '  —  ' : '') + a.textContent.trim();
+        openPath(path, label);
+      };
+      a.addEventListener('click', function (ev) { ev.preventDefault(); go(); });
+      a.addEventListener('keydown', function (ev) { if (ev.key === 'Enter') go(); });
+    });
+  }
+
+  // ===================== UI wiring =====================
+  $('zipfile').addEventListener('change', function () { if (this.files[0]) loadZip(this.files[0]); this.value = ''; });
+  var drop = $('drop');
+  ['dragenter', 'dragover'].forEach(function (t) { document.addEventListener(t, function (e) { e.preventDefault(); drop.classList.add('over'); }); });
+  ['dragleave', 'drop'].forEach(function (t) { document.addEventListener(t, function (e) { e.preventDefault(); drop.classList.remove('over'); }); });
+  document.addEventListener('drop', function (e) { var f = e.dataTransfer.files[0]; if (f) loadZip(f); });
+
+  $('xv-close').onclick = closeViewer;
+  overlay.addEventListener('click', function (e) { if (e.target === overlay) closeViewer(); });
+  document.addEventListener('keydown', function (e) { if (e.key === 'Escape') closeViewer(); });
+  $('xv-expand').onclick = function () { body.querySelectorAll('details').forEach(function (d) { d.open = true; }); };
+  $('xv-collapse').onclick = function () { body.querySelectorAll('details').forEach(function (d, i) { d.open = i === 0; }); };
+  $('xv-copy').onclick = function () { if (currentXml) navigator.clipboard.writeText(currentXml); };
+  $('xv-raw').onclick = function () {
+    if (!currentXml) return;
+    window.open(URL.createObjectURL(new Blob([currentXml], { type: 'application/xml' })), '_blank');
+  };
+})();
+</script>
+</body>
+</html>
